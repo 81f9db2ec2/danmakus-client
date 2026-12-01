@@ -71,4 +71,42 @@ describe('CookieManager', () => {
     expect(fetchCount).toBe(1);
     expect(manager.getCookies()).toContain('SESSDATA=cookie-value');
   });
+
+  test('extractBilibiliCookies deduplicates by name preferring root bilibili.com domain and ignores unrelated hosts', async () => {
+    const future = Math.floor(Date.now() / 1000) + 3600;
+    const multiDomainPayload = {
+      cookie_data: {
+        'fakebilibili.com': {
+          SESSDATA: { name: 'SESSDATA', value: 'evil-value', expires: future },
+        },
+        '.live.bilibili.com': {
+          buvid3: { name: 'buvid3', value: 'live-buvid3', expires: future },
+          LIVE_BUVID: { name: 'LIVE_BUVID', value: 'live-only', expires: future },
+        },
+        '.bilibili.com': {
+          buvid3: { name: 'buvid3', value: 'root-buvid3', expires: future },
+          SESSDATA: { name: 'SESSDATA', value: 'root-sess', expires: future },
+        },
+        'api.bilibili.com': {
+          SESSDATA: { name: 'SESSDATA', value: 'sub-sess', expires: future },
+        },
+      },
+    };
+
+    const manager = new CookieManager(
+      'key',
+      'password',
+      'https://cookie.example.com',
+      3600,
+      async () => new Response(JSON.stringify(multiDomainPayload), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    await expect(manager.updateCookies()).resolves.toBe(true);
+    const cookie = manager.getCookies();
+    expect(cookie).toBe('buvid3=root-buvid3; SESSDATA=root-sess; LIVE_BUVID=live-only');
+    expect(cookie.endsWith(';')).toBe(false);
+  });
 });

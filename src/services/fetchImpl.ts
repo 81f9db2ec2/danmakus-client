@@ -75,7 +75,7 @@ export const fetchImpl: FetchImpl = async (input, init) => {
     }
 
     const headers = new Headers(init?.headers ?? {});
-    populateBilibiliBrowserHeaders(headers);
+    populateBilibiliBrowserHeaders(headers, url);
 
     return {
       ...init,

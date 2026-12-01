@@ -9,7 +9,7 @@ import {
 describe('BilibiliUserAgent', () => {
   it('generates a realistic Chrome UA from known version pool', () => {
     const ua = getStartupBilibiliUserAgent();
-    expect(ua).toMatch(/^Mozilla\/5\.0 \(Windows NT 10\.0; Win64; x64\) AppleWebKit\/537\.36 \(KHTML, like Gecko\) Chrome\/1[23][0-9]\.0\.[0-9]+\.[0-9]+ Safari\/537\.36$/);
+    expect(ua).toMatch(/^Mozilla\/5\.0 \(Windows NT 10\.0; Win64; x64\) AppleWebKit\/537\.36 \(KHTML, like Gecko\) Chrome\/14[0-9]\.0\.[0-9]+\.[0-9]+ Safari\/537\.36$/);
   });
 
   it('provides matching Client Hints', () => {
@@ -45,12 +45,20 @@ describe('BilibiliUserAgent', () => {
 
     const wrapped = wrapBilibiliFetch(mockFetch as any);
 
-    // Call bilibili.com
+    // Call live.bilibili.com subdomain
     await wrapped('https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?id=123');
     expect(capturedHeaders).toBeDefined();
     expect(capturedHeaders?.get('User-Agent')).toBe(getStartupBilibiliUserAgent());
+    expect(capturedHeaders?.get('Origin')).toBe('https://live.bilibili.com');
+    expect(capturedHeaders?.get('Referer')).toBe('https://live.bilibili.com/');
     expect(capturedHeaders?.get('Sec-Ch-Ua-Platform')).toBe('"Windows"');
     expect(capturedHeaders?.get('Sec-Fetch-Site')).toBe('same-site');
+
+    // Call main api.bilibili.com subdomain
+    capturedHeaders = undefined;
+    await wrapped('https://api.bilibili.com/x/web-interface/nav');
+    expect(capturedHeaders?.get('Origin')).toBe('https://www.bilibili.com');
+    expect(capturedHeaders?.get('Referer')).toBe('https://www.bilibili.com/');
 
     // Call non-bilibili domain
     capturedHeaders = undefined;

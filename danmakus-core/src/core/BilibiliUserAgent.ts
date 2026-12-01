@@ -6,14 +6,11 @@ interface ChromeProfile {
 }
 
 const CHROME_PROFILES: readonly ChromeProfile[] = [
-  { major: 133, fullVersion: '133.0.6943.127' },
-  { major: 133, fullVersion: '133.0.6943.98' },
-  { major: 132, fullVersion: '132.0.6834.196' },
-  { major: 132, fullVersion: '132.0.6834.111' },
-  { major: 131, fullVersion: '131.0.6778.265' },
-  { major: 131, fullVersion: '131.0.6778.205' },
-  { major: 130, fullVersion: '130.0.6723.117' },
-  { major: 129, fullVersion: '129.0.6668.101' },
+  { major: 144, fullVersion: '144.0.7559.59' },
+  { major: 143, fullVersion: '143.0.7499.41' },
+  { major: 142, fullVersion: '142.0.7444.60' },
+  { major: 141, fullVersion: '141.0.7390.55' },
+  { major: 140, fullVersion: '140.0.7339.81' },
 ];
 
 function selectRandomProfile(): ChromeProfile {
@@ -62,7 +59,28 @@ export function getStartupBilibiliClientHints(): Record<string, string> {
   };
 }
 
-export function populateBilibiliBrowserHeaders(headers: Headers): void {
+function resolveBilibiliSiteContext(targetUrl?: string): { origin: string; referer: string } {
+  if (targetUrl) {
+    try {
+      const host = new URL(targetUrl).hostname.toLowerCase();
+      if (host === 'live.bilibili.com' || host.endsWith('.live.bilibili.com')) {
+        return {
+          origin: 'https://live.bilibili.com',
+          referer: 'https://live.bilibili.com/',
+        };
+      }
+    } catch {
+      // ignore invalid targetUrl and fall back to main site
+    }
+  }
+  return {
+    origin: 'https://www.bilibili.com',
+    referer: 'https://www.bilibili.com/',
+  };
+}
+
+export function populateBilibiliBrowserHeaders(headers: Headers, targetUrl?: string): void {
+  const site = resolveBilibiliSiteContext(targetUrl);
   if (!headers.has('User-Agent')) {
     headers.set('User-Agent', startupBilibiliUserAgent);
   }
@@ -73,10 +91,10 @@ export function populateBilibiliBrowserHeaders(headers: Headers): void {
     headers.set('Accept-Language', 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7');
   }
   if (!headers.has('Origin')) {
-    headers.set('Origin', 'https://www.bilibili.com');
+    headers.set('Origin', site.origin);
   }
   if (!headers.has('Referer')) {
-    headers.set('Referer', 'https://www.bilibili.com/');
+    headers.set('Referer', site.referer);
   }
 
   const hints = getStartupBilibiliClientHints();
@@ -98,7 +116,7 @@ export function wrapBilibiliFetch(
     }
 
     const headers = new Headers(init?.headers ?? {});
-    populateBilibiliBrowserHeaders(headers);
+    populateBilibiliBrowserHeaders(headers, url);
 
     return resolvedFetch(input, {
       ...init,

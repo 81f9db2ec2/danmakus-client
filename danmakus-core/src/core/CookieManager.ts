@@ -114,26 +114,50 @@ export class CookieManager {
   }
 
   /**
-   * 从CookieCloud响应中提取Bilibili相关Cookie
+   * 从CookieCloud响应中提取Bilibili相关Cookie（按 name 去重，优先主域 .bilibili.com，符合 RFC 6265）
    */
   private extractBilibiliCookies(data: CookieCloudResponse): string {
-    const bilibiliDomains = ['.bilibili.com', 'bilibili.com', '.live.bilibili.com'];
-    const cookiePairs: string[] = [];
+    const nowSec = Date.now() / 1000;
+    const domainPriority = (domain: string): number => {
+      const normalized = domain.trim().toLowerCase().replace(/^\.+/, '');
+      if (normalized === 'bilibili.com') {
+        return 0;
+      }
+      if (normalized === 'live.bilibili.com') {
+        return 1;
+      }
+      if (normalized.endsWith('.bilibili.com')) {
+        return 2;
+      }
+      return -1;
+    };
 
-    for (const [domain, cookies] of Object.entries(data.cookie_data)) {
-      if (bilibiliDomains.some(bilibiliDomain => domain.includes(bilibiliDomain))) {
-        for (const cookie of Object.values(cookies)) {
-          // 检查Cookie是否过期
-          if (cookie.expires && cookie.expires < Date.now() / 1000) {
-            continue;
-          }
+    const matchedEntries = Object.entries(data.cookie_data)
+      .map(([domain, cookies]) => ({ domain, cookies, priority: domainPriority(domain) }))
+      .filter((entry) => entry.priority >= 0)
+      .sort((a, b) => a.priority - b.priority);
 
-          cookiePairs.push(`${cookie.name}=${cookie.value}`);
+    const deduped = new Map<string, string>();
+    for (const { cookies } of matchedEntries) {
+      for (const cookie of Object.values(cookies)) {
+        if (cookie.expires && cookie.expires < nowSec) {
+          continue;
+        }
+        const name = typeof cookie.name === 'string' ? cookie.name.trim() : '';
+        const value = typeof cookie.value === 'string' ? cookie.value.trim() : '';
+        if (!name) {
+          continue;
+        }
+        const existing = deduped.get(name);
+        if (existing === undefined || (existing === '' && value !== '')) {
+          deduped.set(name, value);
         }
       }
     }
 
-    return cookiePairs.join('; ');
+    return Array.from(deduped.entries())
+      .map(([name, value]) => `${name}=${value}`)
+      .join('; ');
   }
 
   /**

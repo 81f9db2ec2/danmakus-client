@@ -1,9 +1,43 @@
 import { type LiveWsRoomConfig } from '../types/index.js';
-import { mergeCookieJar, readCookieValue } from './BilibiliCookie.js';
+import { mergeCookieJar, normalizeCookieHeader, readCookieValue, setCookieValues } from './BilibiliCookie.js';
 import { BilibiliAuthApi } from './BilibiliAuthApi.js';
 import { populateBilibiliBrowserHeaders } from './BilibiliUserAgent.js';
 
 type FetchImpl = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+
+export interface BilibiliRiskControlErrorDetails {
+  roomId: number;
+  uid: number;
+  vVoucher: string;
+  hasCookie: boolean;
+  hasBuvid3: boolean;
+  rawMessage: string;
+}
+
+export class BilibiliRiskControlError extends Error {
+  readonly code = -352;
+  readonly roomId: number;
+  readonly uid: number;
+  readonly vVoucher: string;
+  readonly hasCookie: boolean;
+  readonly hasBuvid3: boolean;
+  readonly isGaiaChallenge: boolean;
+
+  constructor(details: BilibiliRiskControlErrorDetails) {
+    const isGaiaChallenge = details.vVoucher.length > 0;
+    const message = isGaiaChallenge
+      ? `获取房间 ${details.roomId} 鉴权信息失败: B站风控拦截 (-352, Gaia 人机校验, uid=${details.uid || 'unknown'}, vvoucher=${details.vVoucher})，请在浏览器登录该账号完成验证后同步 Cookie`
+      : `获取房间 ${details.roomId} 鉴权信息失败: ${details.rawMessage} (wbi=on,cookie=${details.hasCookie ? 'present' : 'missing'},buvid3=${details.hasBuvid3 ? 'present' : 'missing'},vvoucher=none)`;
+    super(message);
+    this.name = 'BilibiliRiskControlError';
+    this.roomId = details.roomId;
+    this.uid = details.uid;
+    this.vVoucher = details.vVoucher;
+    this.hasCookie = details.hasCookie;
+    this.hasBuvid3 = details.hasBuvid3;
+    this.isGaiaChallenge = isGaiaChallenge;
+  }
+}
 
 const WBI_KEY_REFRESH_INTERVAL_MS = 60 * 60 * 1000;
 const DEFAULT_BILIBILI_LIVE_WS_HOST = 'broadcastlv.chat.bilibili.com';
@@ -201,11 +235,6 @@ export class BilibiliLiveWsAuthApi {
     }
 
     await this.warmupBiliSession();
-    const query = await this.buildWbiQueryString({
-      id: String(roomId),
-      type: '0',
-    });
-    const url = `https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?${query}`;
 
     type DanmuInfoPayload = {
       code?: unknown;
@@ -213,39 +242,59 @@ export class BilibiliLiveWsAuthApi {
       msg?: unknown;
       data?: {
         token?: unknown;
+        v_voucher?: unknown;
         host_list?: Array<{ host?: unknown; port?: unknown; wss_port?: unknown }>;
       };
     };
 
-    const queryDanmuInfo = async (): Promise<{ payload: DanmuInfoPayload; vVoucher: string; hasCookie: boolean }> => {
-      const response = await this.queryBiliApi(url);
+    const queryDanmuInfo = async (): Promise<{
+      payload: DanmuInfoPayload;
+      vVoucher: string;
+      hasCookie: boolean;
+      hasBuvid3: boolean;
+    }> => {
+      const query = await this.buildWbiQueryString({
+        id: String(roomId),
+        type: '0',
+        web_location: '444.8',
+      });
+      const url = `https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?${query}`;
+      const hasCookie = this.cookieJar.trim().length > 0;
+      const hasBuvid3 = Boolean(readCookieValue(this.cookieJar, 'buvid3')?.trim());
+      const response = await this.queryBiliApi(url, 'GET', undefined, {
+        Referer: `https://live.bilibili.com/${roomId}`,
+      });
       if (!response.ok) {
         const message = await response.text().catch(() => '');
         throw new Error(`获取房间 ${roomId} 鉴权信息失败: HTTP ${response.status}${message ? ` ${message}` : ''}`);
       }
       const payload = await response.json() as DanmuInfoPayload;
-      const vVoucher = response.headers.get('x-bili-gaia-vvoucher')
+      const headerVoucher = response.headers.get('x-bili-gaia-vvoucher')
         ?? response.headers.get('X-Bili-Gaia-VVoucher')
         ?? '';
+      const bodyVoucher = typeof payload.data?.v_voucher === 'string' ? payload.data.v_voucher : '';
+      const vVoucher = (headerVoucher || bodyVoucher).trim();
       return {
         payload,
-        vVoucher: vVoucher.trim(),
-        hasCookie: this.cookieJar.trim().length > 0,
+        vVoucher,
+        hasCookie,
+        hasBuvid3,
       };
     };
 
-    let first = await queryDanmuInfo();
-    let payload = first.payload;
-    let vVoucher = first.vVoucher;
-    let hasCookie = first.hasCookie;
-    if (payload.code === -352) {
-      await this.warmupBiliSession(true);
-      const second = await queryDanmuInfo();
-      payload = second.payload;
-      vVoucher = second.vVoucher;
-      hasCookie = second.hasCookie;
+    let attempt = await queryDanmuInfo();
+    if (attempt.payload.code === -352) {
+      // 携带 buvid3 仍返回 Gaia v_voucher 说明账号/IP 已被风控拦截，立即重放只会加重风控；
+      // 仅在缺少 v_voucher 或缺少 buvid3 时刷新 WBI key 与设备指纹重试一次。
+      const shouldRetry = !attempt.vVoucher || !attempt.hasBuvid3;
+      if (shouldRetry) {
+        this.invalidateWbiKeys();
+        await this.warmupBiliSession(true);
+        attempt = await queryDanmuInfo();
+      }
     }
 
+    const { payload, vVoucher, hasCookie, hasBuvid3 } = attempt;
     if (payload.code !== 0) {
       const message = typeof payload.message === 'string' && payload.message.trim()
         ? payload.message.trim()
@@ -253,7 +302,16 @@ export class BilibiliLiveWsAuthApi {
           ? payload.msg.trim()
           : `code=${String(payload.code)}`);
       if (payload.code === -352) {
-        throw new Error(`获取房间 ${roomId} 鉴权信息失败: ${message} (wbi=on,cookie=${hasCookie ? 'present' : 'missing'},vvoucher=${vVoucher || 'none'})`);
+        const uidText = readCookieValue(this.cookieJar, 'DedeUserID');
+        const uid = uidText && /^[0-9]+$/.test(uidText) ? Number(uidText) : 0;
+        throw new BilibiliRiskControlError({
+          roomId,
+          uid,
+          vVoucher,
+          hasCookie,
+          hasBuvid3,
+          rawMessage: message,
+        });
       }
       throw new Error(`获取房间 ${roomId} 鉴权信息失败: ${message}`);
     }
@@ -333,20 +391,32 @@ export class BilibiliLiveWsAuthApi {
   }
 
   private useCookie(cookie: string): void {
-    const normalized = cookie.trim();
+    const normalized = normalizeCookieHeader(cookie);
     if (normalized === this.baseCookie) {
       return;
     }
 
     this.baseCookie = normalized;
     this.cookieJar = normalized;
-    this.buvid = '';
+    this.buvid = readCookieValue(normalized, 'buvid3')?.trim() ?? '';
     this.sessionWarmAt = 0;
+    this.invalidateWbiKeys();
   }
 
-  private buildBiliHeaders(): Headers {
+  private invalidateWbiKeys(): void {
+    this.wbiImgKey = '';
+    this.wbiSubKey = '';
+    this.wbiKeyExpireAt = 0;
+  }
+
+  private buildBiliHeaders(url?: string, extraHeaders?: Record<string, string>): Headers {
     const headers = new Headers();
-    populateBilibiliBrowserHeaders(headers);
+    if (extraHeaders) {
+      for (const [key, value] of Object.entries(extraHeaders)) {
+        headers.set(key, value);
+      }
+    }
+    populateBilibiliBrowserHeaders(headers, url);
 
     const cookie = this.cookieJar.trim();
     if (cookie) {
@@ -355,8 +425,13 @@ export class BilibiliLiveWsAuthApi {
     return headers;
   }
 
-  private async queryBiliApi(url: string, method: string = 'GET', body?: unknown): Promise<Response> {
-    const headers = this.buildBiliHeaders();
+  private async queryBiliApi(
+    url: string,
+    method: string = 'GET',
+    body?: unknown,
+    extraHeaders?: Record<string, string>,
+  ): Promise<Response> {
+    const headers = this.buildBiliHeaders(url, extraHeaders);
     const options: RequestInit = {
       method,
       headers,
@@ -389,24 +464,79 @@ export class BilibiliLiveWsAuthApi {
 
   private async warmupBiliSession(force = false): Promise<void> {
     const now = Date.now();
+    const existingBuvid3 = readCookieValue(this.cookieJar, 'buvid3')?.trim() ?? '';
+    const existingBuvid4 = readCookieValue(this.cookieJar, 'buvid4')?.trim() ?? '';
+    if (!force && existingBuvid3) {
+      this.buvid = existingBuvid3;
+      if (existingBuvid4 || (this.sessionWarmAt > 0 && now - this.sessionWarmAt < 10 * 60 * 1000)) {
+        this.sessionWarmAt = now;
+        return;
+      }
+    }
     if (!force && this.sessionWarmAt > 0 && now - this.sessionWarmAt < 10 * 60 * 1000) {
       return;
     }
 
-    const response = await this.fetchImpl('https://api.bilibili.com/x/web-frontend/getbuvid', {
-      method: 'GET',
-      headers: this.buildBiliHeaders(),
-    });
-    this.persistCookiesFromResponse(response);
-    if (response.ok) {
-      const payload = await response.json() as {
-        code?: unknown;
-        data?: { buvid?: unknown };
-      };
-      if (payload.code === 0 && typeof payload.data?.buvid === 'string' && payload.data.buvid.trim()) {
-        this.buvid = payload.data.buvid.trim();
+    let fetchedBuvid3 = '';
+    let fetchedBuvid4 = '';
+
+    const spiUrl = 'https://api.bilibili.com/x/frontend/finger/spi';
+    try {
+      const spiResponse = await this.fetchImpl(spiUrl, {
+        method: 'GET',
+        headers: this.buildBiliHeaders(spiUrl),
+      });
+      this.persistCookiesFromResponse(spiResponse);
+      if (spiResponse.ok) {
+        const spiPayload = await spiResponse.json() as {
+          code?: unknown;
+          data?: { b_3?: unknown; b_4?: unknown };
+        };
+        if (spiPayload.code === 0) {
+          if (typeof spiPayload.data?.b_3 === 'string' && spiPayload.data.b_3.trim()) {
+            fetchedBuvid3 = spiPayload.data.b_3.trim();
+          }
+          if (typeof spiPayload.data?.b_4 === 'string' && spiPayload.data.b_4.trim()) {
+            fetchedBuvid4 = spiPayload.data.b_4.trim();
+          }
+        }
+      }
+    } catch {
+      // 回退到 getbuvid 接口
+    }
+
+    if (!fetchedBuvid3) {
+      const getBuvidUrl = 'https://api.bilibili.com/x/web-frontend/getbuvid';
+      try {
+        const response = await this.fetchImpl(getBuvidUrl, {
+          method: 'GET',
+          headers: this.buildBiliHeaders(getBuvidUrl),
+        });
+        this.persistCookiesFromResponse(response);
+        if (response.ok) {
+          const payload = await response.json() as {
+            code?: unknown;
+            data?: { buvid?: unknown };
+          };
+          if (payload.code === 0 && typeof payload.data?.buvid === 'string' && payload.data.buvid.trim()) {
+            fetchedBuvid3 = payload.data.buvid.trim();
+          }
+        }
+      } catch {
+        // 保留既有 cookieJar 继续尝试
       }
     }
+
+    if (fetchedBuvid3 || fetchedBuvid4) {
+      // getbuvid/spi 响应通常不带 Set-Cookie，必须显式写入 cookieJar 才能在后续 getDanmuInfo 中生效
+      this.cookieJar = setCookieValues(
+        this.cookieJar,
+        { buvid3: fetchedBuvid3 || undefined, buvid4: fetchedBuvid4 || undefined },
+        { overwrite: force },
+      );
+    }
+
+    this.buvid = readCookieValue(this.cookieJar, 'buvid3')?.trim() || fetchedBuvid3 || this.buvid;
     this.sessionWarmAt = now;
   }
 

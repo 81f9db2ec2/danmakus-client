@@ -1,7 +1,8 @@
 export { DanmakuClient } from '../core/DanmakuClient.js';
 export { createInMemoryLiveSessionOutbox } from '../core/InMemoryLiveSessionOutbox.js';
 export { BilibiliAuthApi, BilibiliQrLoginSession, BilibiliCookieRefreshError, generateBilibiliCorrespondPath } from '../core/BilibiliAuthApi.js';
-export { mergeCookieJar, parseCookieHeader, readCookieValue } from '../core/BilibiliCookie.js';
+export { BilibiliLiveWsAuthApi, BilibiliRiskControlError, type BilibiliRiskControlErrorDetails } from '../core/BilibiliLiveWsAuthApi.js';
+export { mergeCookieJar, normalizeCookieHeader, parseCookieHeader, readCookieValue, setCookieValues } from '../core/BilibiliCookie.js';
 export { getStartupBilibiliUserAgent, getStartupBilibiliClientHints, populateBilibiliBrowserHeaders } from '../core/BilibiliUserAgent.js';
 export {
   BACKEND_API_ORIGINS,

@@ -595,4 +595,25 @@ describe("DanmakuHoldingRoomCoordinator room selection", () => {
     expect(getUpdateConnectionsCallCount()).toBe(1);
     expect(getStatusChangedCallCount()).toBe(1);
   });
+
+  it("pauses queued room connections during active cooldown and resumes after reschedule", async () => {
+    let cooldownUntil = Date.now() + 60_000;
+    const { coordinator, queuedConnects } = createCoordinatorContext({
+      holdingRooms: [201, 301],
+    });
+    (coordinator as any).context.getRoomConnectCooldownUntil = () => cooldownUntil;
+
+    coordinator.queueRoomConnect(201, "server");
+    coordinator.queueRoomConnect(301, "server");
+
+    await coordinator.processQueuedRoomConnect();
+    expect(queuedConnects).toEqual([]);
+
+    cooldownUntil = 0;
+    coordinator.rescheduleQueuedRoomConnect();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    expect(queuedConnects).toEqual([{ roomId: 201, priority: "server" }]);
+    coordinator.clearQueuedRoomConnects();
+  });
 });

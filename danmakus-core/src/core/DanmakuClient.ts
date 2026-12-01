@@ -1,13 +1,13 @@
 import { EventEmitter } from 'eventemitter3';
 import { LiveWS } from '@laplace.live/ws/client';
 import { AuthManager } from './AuthManager.js';
-import { BilibiliLiveWsAuthApi } from './BilibiliLiveWsAuthApi.js';
+import { BilibiliLiveWsAuthApi, BilibiliRiskControlError } from './BilibiliLiveWsAuthApi.js';
 import { ConfigManager } from './ConfigManager.js';
 import { RuntimeConnection } from './RuntimeConnection.js';
 import { RuntimeEndpoints } from './RuntimeEndpoints.js';
 import { StreamerStatusManager } from './StreamerStatusManager.js';
 import { AccountApiClient } from './AccountApiClient.js';
-import { readCookieValue } from './BilibiliCookie.js';
+import { normalizeCookieHeader, readCookieValue } from './BilibiliCookie.js';
 import { DanmakuMessageQueue } from './DanmakuMessageQueue.js';
 import { DanmakuHoldingRoomCoordinator } from './DanmakuHoldingRoomCoordinator.js';
 import { DanmakuControlState } from './DanmakuControlState.js';
@@ -38,6 +38,23 @@ const ROOM_CONNECT_START_INTERVAL = 10_000;
 const ACTIVE_RUNTIME_ERROR_RETENTION_MS = 5 * 60 * 1000;
 const LIVEWS_CONNECT_ATTEMPT_TIMEOUT_MS = 5_000;
 const LIVEWS_HEARTBEAT_TIMEOUT_MS = 45_000;
+const GAIA_RISK_CONTROL_BACKOFF_MS = [
+  5 * 60 * 1000,
+  15 * 60 * 1000,
+  30 * 60 * 1000,
+  60 * 60 * 1000,
+] as const;
+const GENERIC_RISK_CONTROL_BACKOFF_MS = [
+  60 * 1000,
+  5 * 60 * 1000,
+  15 * 60 * 1000,
+  30 * 60 * 1000,
+] as const;
+
+function formatCooldownDuration(ms: number): string {
+  const minutes = Math.max(1, Math.round(ms / 60_000));
+  return `${minutes} 分钟`;
+}
 
 function generateClientId(): string {
   if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) {
@@ -128,6 +145,9 @@ export class DanmakuClient extends EventEmitter<DanmakuClientEvents> {
   private recentErrors: ClientErrorRecord[] = [];
   private runtimeGeneration = 0;
   private serverTime?: { unixMs: number; monotonicMs: number };
+  private riskControlCooldownUntil = 0;
+  private riskControlStrikeCount = 0;
+  private riskControlCredentialSignature = '';
 
   get holdingRoomIds(): number[] {
     return this.holdingRoomCoordinator.getHoldingRoomIds();
@@ -189,6 +209,7 @@ export class DanmakuClient extends EventEmitter<DanmakuClientEvents> {
         this.statusManager?.updateHoldingRooms(roomIds);
       },
       getRoomConnectStartInterval: () => this.roomConnectStartInterval,
+      getRoomConnectCooldownUntil: () => this.riskControlCooldownUntil,
       notifyStatusChanged: () => {
         this.emitStatusChanged();
       },
@@ -457,6 +478,7 @@ export class DanmakuClient extends EventEmitter<DanmakuClientEvents> {
     this.resetMessageStats();
     this.activeError = null;
     this.recentErrors = [];
+    this.clearRiskControlCooldown();
     this.messageQueue.resetState();
     this.serverTime = undefined;
     this.isStopping = false;
@@ -517,6 +539,7 @@ export class DanmakuClient extends EventEmitter<DanmakuClientEvents> {
       this.logger.info(`正在连接到房间 ${roomId} (优先级: ${priority})...`);
 
       const connectionOptions = await this.resolveLiveWsConnectionOptions(roomId);
+      this.clearRiskControlCooldown();
       if (
         generation !== this.runtimeGeneration
         || !this.isRunning
@@ -593,8 +616,15 @@ export class DanmakuClient extends EventEmitter<DanmakuClientEvents> {
     } catch (error) {
       this.logger.error(`连接到房间 ${roomId} 失败:`, error);
       const normalizedError = error instanceof Error ? error : new Error(String(error));
-      this.recordError(normalizedError, { category: 'livews', code: 'LIVEWS_CONNECT_FAILED', roomId, recoverable: true });
-      this.emit('error', normalizedError, roomId);
+      const riskControl = this.extractRiskControlInfo(normalizedError);
+      if (riskControl) {
+        const displayError = this.applyRiskControlCooldown(riskControl, roomId, normalizedError);
+        this.recordError(displayError, { category: 'livews', code: 'BILIBILI_RISK_CONTROL', roomId, recoverable: true });
+        this.emit('error', displayError, roomId);
+      } else {
+        this.recordError(normalizedError, { category: 'livews', code: 'LIVEWS_CONNECT_FAILED', roomId, recoverable: true });
+        this.emit('error', normalizedError, roomId);
+      }
       if (generation === this.runtimeGeneration && this.isRunning && !this.isStopping) {
         this.updateConnections();
       }
@@ -813,6 +843,73 @@ export class DanmakuClient extends EventEmitter<DanmakuClientEvents> {
 
   private getPreferredCookie(): { source: CookieSource; value: string; } | null {
     return this.authManager.getPreferredCookie();
+  }
+
+  private getCurrentCredentialSignature(): string {
+    const preferred = this.getPreferredCookie();
+    if (!preferred?.value) {
+      return '';
+    }
+    return `${preferred.source}:${normalizeCookieHeader(preferred.value)}`;
+  }
+
+  private extractRiskControlInfo(error: Error): { isGaiaChallenge: boolean; vVoucher: string } | null {
+    if (error instanceof BilibiliRiskControlError) {
+      return {
+        isGaiaChallenge: error.isGaiaChallenge,
+        vVoucher: error.vVoucher,
+      };
+    }
+
+    const message = error.message || '';
+    if (!/(^|[^0-9])-352([^0-9]|$)/.test(message)) {
+      return null;
+    }
+
+    const voucherMatch = message.match(/vvoucher=(voucher_[^\s,)]+)/i);
+    const vVoucher = voucherMatch?.[1] ?? '';
+    return {
+      isGaiaChallenge: vVoucher.length > 0,
+      vVoucher,
+    };
+  }
+
+  private applyRiskControlCooldown(
+    riskInfo: { isGaiaChallenge: boolean; vVoucher: string },
+    roomId: number,
+    originalError: Error,
+  ): Error {
+    const credentialSignature = this.getCurrentCredentialSignature();
+    if (credentialSignature !== this.riskControlCredentialSignature) {
+      this.riskControlStrikeCount = 0;
+      this.riskControlCredentialSignature = credentialSignature;
+    }
+
+    this.riskControlStrikeCount += 1;
+    const backoffTable = riskInfo.isGaiaChallenge
+      ? GAIA_RISK_CONTROL_BACKOFF_MS
+      : GENERIC_RISK_CONTROL_BACKOFF_MS;
+    const cooldownMs = backoffTable[Math.min(this.riskControlStrikeCount - 1, backoffTable.length - 1)]!;
+    this.riskControlCooldownUntil = Date.now() + cooldownMs;
+    this.holdingRoomCoordinator.rescheduleQueuedRoomConnect();
+
+    const durationLabel = formatCooldownDuration(cooldownMs);
+    this.logger.warn(
+      `房间 ${roomId} 触发 B 站风控 (-352, gaia=${riskInfo.isGaiaChallenge ? 'yes' : 'no'}, strike=${this.riskControlStrikeCount})，暂停新建连接 ${durationLabel}`
+    );
+    return new Error(
+      `${originalError.message}（已暂停新建直播间连接 ${durationLabel} 以防加重风控，更新 Cookie 或重新登录后将立即重试）`
+    );
+  }
+
+  private clearRiskControlCooldown(reason?: string): void {
+    const hadCooldown = this.riskControlCooldownUntil > 0 || this.riskControlStrikeCount > 0;
+    this.riskControlCooldownUntil = 0;
+    this.riskControlStrikeCount = 0;
+    this.riskControlCredentialSignature = '';
+    if (hadCooldown && reason) {
+      this.logger.info(reason);
+    }
   }
 
   /**
@@ -1607,6 +1704,16 @@ export class DanmakuClient extends EventEmitter<DanmakuClientEvents> {
       fetchImpl: config.fetchImpl,
     });
     this.authManager.onStateChanged((state) => {
+      if (this.riskControlCooldownUntil > 0) {
+        const currentSignature = this.getCurrentCredentialSignature();
+        if (currentSignature && currentSignature !== this.riskControlCredentialSignature) {
+          this.clearRiskControlCooldown('检测到 B 站凭据已更新，解除风控冷却并恢复连接队列');
+          this.holdingRoomCoordinator.rescheduleQueuedRoomConnect();
+          if (this.isRunning && !this.isStopping) {
+            this.updateConnections();
+          }
+        }
+      }
       this.emit('authStateChanged', state);
       this.emit('cookieUpdated');
     });

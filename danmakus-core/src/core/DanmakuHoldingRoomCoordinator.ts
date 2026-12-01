@@ -39,6 +39,7 @@ interface DanmakuHoldingRoomContext {
   refreshStatusNow(): void;
   updateHoldingRooms(roomIds: number[]): void;
   getRoomConnectStartInterval(): number;
+  getRoomConnectCooldownUntil?: () => number;
   notifyStatusChanged(): void;
   logger: ScopedLogger;
 }
@@ -310,6 +311,14 @@ export class DanmakuHoldingRoomCoordinator {
     this.lastRoomConnectStartAt = 0;
   }
 
+  rescheduleQueuedRoomConnect(): void {
+    if (this.roomConnectQueueTimer) {
+      clearTimeout(this.roomConnectQueueTimer);
+      this.roomConnectQueueTimer = undefined;
+    }
+    this.scheduleQueuedRoomConnect();
+  }
+
   scheduleQueuedRoomConnect(): void {
     if (
       this.roomConnectQueueTimer
@@ -322,9 +331,12 @@ export class DanmakuHoldingRoomCoordinator {
 
     const now = Date.now();
     const elapsed = now - this.lastRoomConnectStartAt;
-    const waitMs = this.lastRoomConnectStartAt === 0
+    const intervalWaitMs = this.lastRoomConnectStartAt === 0
       ? 0
       : Math.max(0, this.context.getRoomConnectStartInterval() - elapsed);
+    const cooldownUntil = this.context.getRoomConnectCooldownUntil?.() ?? 0;
+    const cooldownWaitMs = cooldownUntil > now ? cooldownUntil - now : 0;
+    const waitMs = Math.max(intervalWaitMs, cooldownWaitMs);
 
     this.roomConnectQueueTimer = setTimeout(() => {
       this.roomConnectQueueTimer = undefined;
@@ -335,6 +347,12 @@ export class DanmakuHoldingRoomCoordinator {
   async processQueuedRoomConnect(): Promise<void> {
     if (!this.context.isRunning() || this.context.isStopping()) {
       this.clearQueuedRoomConnects();
+      return;
+    }
+
+    const cooldownUntil = this.context.getRoomConnectCooldownUntil?.() ?? 0;
+    if (cooldownUntil > Date.now()) {
+      this.scheduleQueuedRoomConnect();
       return;
     }
 
